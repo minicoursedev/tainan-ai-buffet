@@ -236,12 +236,64 @@ def validators(headers):
     return {key: headers[key] for key in ('etag', 'last-modified') if headers.get(key)}
 
 
+def profile_avatars(photo, page, final_url):
+    platform = photo.get('platform')
+    domains = {'threads': ('threads.com', 'threads.net'), 'instagram': ('instagram.com',)}.get(platform)
+    if not domains:
+        return []
+    urls = [photo['source'], final_url]
+    if page.get('og:url'):
+        urls.append(page.get('og:url'))
+    key = profile_key(photo['source'])
+    if not key:
+        return []
+    for url in urls:
+        parts = urlsplit(url)
+        if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
+                or not any(parts.hostname == h or parts.hostname.endswith('.' + h) for h in domains)
+                or profile_key(url) != key):
+            return []
+    candidates = []
+    stack = list(page.json_blocks)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack.extend(value for value in node.values() if isinstance(value, (dict, list)))
+            if str(node.get('username', '')).lower() != key:
+                continue
+            entries = [(node.get('profile_pic_url_hd'), 'profile_pic_url_hd')]
+            info = node.get('hd_profile_pic_url_info')
+            if isinstance(info, dict):
+                entries.append((info.get('url'), 'hd_profile_pic_url_info'))
+            versions = node.get('hd_profile_pic_versions')
+            if isinstance(versions, list):
+                entries.extend((version.get('url'), 'hd_profile_pic_versions')
+                               for version in versions if isinstance(version, dict))
+            entries.append((node.get('profile_pic_url'), 'profile_pic_url'))
+            for url, field in entries:
+                if not isinstance(url, str):
+                    continue
+                parts = urlsplit(url)
+                host = parts.hostname or ''
+                if parts.scheme == 'https' and not parts.username and not parts.password and any(
+                        host == h or host.endswith('.' + h) for h in ('cdninstagram.com', 'fbcdn.net')):
+                    candidates.append((https_url(url), '官方帳號 ' + key + ' 的 ' + field))
+        elif isinstance(node, list):
+            stack.extend(node)
+    return candidates
+
+
 def discover_candidates(photo, body, final_url, expected_name=''):
     """Use only URLs actually supplied by the verified profile, never rewrite CDN URLs."""
-    fallback, evidence = discover(photo, body, final_url, expected_name)
-    candidates = []
+    page = Page(body.decode('utf-8', errors='replace'))
+    candidates = profile_avatars(photo, page, final_url)
+    try:
+        fallback, evidence = discover(photo, body, final_url, expected_name)
+    except ValueError:
+        if not candidates:
+            raise
+        fallback = None
     if photo.get('platform') == 'line':
-        page = Page(body.decode('utf-8', errors='replace'))
         for block in page.json_blocks:
             try:
                 data = json.loads(block['props']['pageProps']['initialDataString'])
@@ -251,34 +303,8 @@ def discover_candidates(photo, body, final_url, expected_name=''):
                     candidates.append((https_url(original), evidence + '；官方頁 profile.profileImg.original'))
             except (KeyError, TypeError, ValueError):
                 continue
-    if photo.get('platform') in ('instagram', 'threads'):
-        page = Page(body.decode('utf-8', errors='replace'))
-        stack = list(page.json_blocks)
-        while stack:
-            node = stack.pop()
-            if isinstance(node, dict):
-                stack.extend(value for value in node.values() if isinstance(value, (dict, list)))
-                if str(node.get('username', '')).lower() != profile_key(photo['source']):
-                    continue
-                entries = [(node.get('profile_pic_url_hd'), 'profile_pic_url_hd')]
-                info = node.get('hd_profile_pic_url_info')
-                if isinstance(info, dict):
-                    entries.append((info.get('url'), 'hd_profile_pic_url_info'))
-                versions = node.get('hd_profile_pic_versions')
-                if isinstance(versions, list):
-                    entries.extend((version.get('url'), 'hd_profile_pic_versions')
-                                   for version in versions if isinstance(version, dict))
-                entries.append((node.get('profile_pic_url'), 'profile_pic_url'))
-                for url, field in entries:
-                    if not isinstance(url, str):
-                        continue
-                    host = urlsplit(url).hostname or ''
-                    if (any(host == h or host.endswith('.' + h) for h in ('cdninstagram.com', 'fbcdn.net'))
-                            and re.search(r'/t\d+(?:\.\d+)*-(?:19|1)/', urlsplit(url).path)):
-                        candidates.append((https_url(url), evidence + '；相同帳號公開資料 ' + field))
-            elif isinstance(node, list):
-                stack.extend(node)
-    candidates.append((fallback, evidence))
+    if fallback:
+        candidates.append((fallback, evidence))
     candidates = list({url: (url, proof) for url, proof in candidates}.values())
     def priority(candidate):
         url, proof = candidate
@@ -295,8 +321,8 @@ def discover_candidates(photo, body, final_url, expected_name=''):
 
 
 def official_sources(store):
-    photo = store['shopPhoto']
-    sources = [photo]
+    photo = store.get('shopPhoto') or {}
+    sources = [photo] if photo.get('source') else []
     # These are the catalog's reviewed official accounts, not guessed handles.
     for platform in ('threads', 'facebook', 'instagram'):
         source = (store.get('social') or {}).get(platform)
@@ -320,8 +346,8 @@ def linked_official_sources(photo, body):
 def decode(data):
     try:
         with Image.open(io.BytesIO(data)) as image:
-            if image.format not in ('PNG', 'JPEG', 'WEBP', 'GIF'):
-                raise ValueError('不支援的圖片格式')
+            if image.format in ('EPS', 'WMF'):
+                raise ValueError('向量頭像需要先轉為點陣圖片。')
             image.seek(0)
             image.load()
             return ImageOps.exif_transpose(image).convert('RGBA')
@@ -372,16 +398,29 @@ def render(image):
     raise ValueError('Logo WebP 超過 100 KB')
 
 
-def sync_one(store, previous, client, assets=ASSETS, reviewed=None):
+def known_profile_source(candidate):
+    domains = {'threads': ('threads.com', 'threads.net'), 'instagram': ('instagram.com',),
+               'facebook': ('facebook.com',), 'line': ('line.me', 'line.biz')}
+    url = candidate['source']
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password:
+        return False
+    return any(parts.hostname == domain or parts.hostname.endswith('.' + domain)
+               for domain in domains.get(candidate.get('platform'), ()))
+
+
+def sync_one(store, previous, client, assets=ASSETS, reviewed=None, *, verify_source=False):
     photo = store.get('shopPhoto') or {}
-    if not photo.get('source'):
+    sources = official_sources(store)
+    if verify_source and photo.get('status') != 'verified':
+        sources = [candidate for candidate in sources if known_profile_source(candidate)]
+    if not sources or (not verify_source and not photo.get('source')):
         return previous, None, 'missing-source', '沒有官方頭像來源'
-    if photo.get('status') != 'verified':
+    if not verify_source and photo.get('status') != 'verified':
         return previous, None, 'needs-review', '既有頭像未確認為官方頭像'
     path = assets / store['id'] / 'logo.webp'
     old_valid = path.exists() and previous.get('sha256') == sha(path.read_bytes()) and previous.get('contentBox')
     attempts, selected = [], None
-    sources = official_sources(store)
     if reviewed:
         if (reviewed.get('id') != store['id'] or reviewed.get('checkedAt') != now()[:10]
                 or not reviewed.get('evidence') or not re.fullmatch(r'[a-f0-9]{64}', reviewed.get('sha256', ''))
@@ -482,8 +521,8 @@ def sync_one(store, previous, client, assets=ASSETS, reviewed=None):
         record['sourceValidators'] = validators(headers)
     url = PUBLIC_BASE + path.relative_to(assets).as_posix() + '?v=' + record['sha256'][:16]
     updated = copy.deepcopy(photo)
-    if photo.get('url') != url or photo['source'] != source_photo['source']:
-        updated.update(url=url, source=source_photo['source'], platform=source_photo['platform'],
+    if photo.get('url') != url or photo.get('source') != source_photo['source'] or photo.get('status') != 'verified':
+        updated.update(url=url, status='verified', source=source_photo['source'], platform=source_photo['platform'],
                        checkedAt=now()[:10],
                        note=evidence + '；本站 Logo 最長邊 256 px、完整置中、小圖不放大；來源尺寸 ' +
                        ' × '.join(map(str, record['sourceSize'])) + '。')
